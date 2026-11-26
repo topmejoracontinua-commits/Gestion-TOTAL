@@ -6831,7 +6831,7 @@
         const r = kref(f.ref); f.compraId = '';
         if (r.length < 4) return;
         const hit = sols.filter(so => [so.referencia_proveedor, so.referencia].some(v => { const a = kref(v); return a.length >= 4 && (a.includes(r) || r.includes(a)); }));
-        if (hit.length === 1) f.compraId = hit[0].id;
+        // No se fuerza una compra: la que coincide con la referencia tiene prioridad y el resto se reparte; cada línea se puede asignar a mano
       });
       odFacCalcular();
       odFacRender();
@@ -6867,17 +6867,36 @@
       f.impExistente = impDeFactura[f.factura] ?? null;
       if (!f.destTocado && f.dest === '' && f.impExistente) f.dest = f.impExistente;
       const refKey = odRefKey(f.ref);
-      f.lineas.forEach(l => {
+      // Las líneas asignadas a mano se procesan primero (reservan su cantidad); se muestran en el orden original
+      const plTmp = [];
+      const ordenLin = f.lineas.map((_, i) => i).sort((a, b) => (f.manual?.[b] ? 1 : 0) - (f.manual?.[a] ? 1 : 0) || a - b);
+      ordenLin.forEach(li => {
+        const l = f.lineas[li];
         const prod = prodPorCodigo.get(l.codigo);
-        const pl = { ...l, productoId: prod?.id ?? null, asigs: [], yaVinculado: 0, falta: 0, difPrecio: null };
+        const pl = { ...l, li, productoId: prod?.id ?? null, asigs: [], yaVinculado: 0, falta: 0, difPrecio: null };
         f.cubFact += l.qty;
-        if (!prod) { pl.falta = l.qty; f.cubFalta += l.qty; f.planLineas.push(pl); return; }
+        if (!prod) { pl.falta = l.qty; f.cubFalta += l.qty; plTmp[li] = pl; return; }
         let resto = l.qty;
         if (f.incluida) {
           const k = f.factura + '|' + prod.id;
           const yaQty = Math.min(ya[k] ?? 0, resto);
           if (yaQty > 0) { ya[k] -= yaQty; resto -= yaQty; pl.yaVinculado = yaQty; f.cubAsig += yaQty; }
-          const cands = (lineasPorProd.get(prod.id) ?? []).filter(x => pend[x.id] > 0 && (!f.compraId || x.solicitud_id === f.compraId)).sort((a, b) => {
+          // Asignación manual de esta línea: { idLineaCompra: cantidad }
+          const man = f.manual?.[li];
+          if (man) {
+            pl.manual = true;
+            for (const [lid, q] of Object.entries(man)) {
+              const x = lineaById[lid]; if (!x || x.producto_id !== prod.id) continue;
+              const t = Math.min(Number(q) || 0, resto, pend[x.id]);
+              if (t <= 0) continue;
+              pend[x.id] -= t; resto -= t;
+              const s = solById[x.solicitud_id];
+              pl.asigs.push({ lineaId: x.id, solId: x.solicitud_id, solRef: s?.referencia ?? '?', cantidad: t, precioCompra: Number(x.precio_unitario ?? 0) });
+              f.cubAsig += t; f.cubNuevas += t; f.fobAsig += t * Number(x.precio_unitario ?? 0);
+              if (l.precio && x.precio_unitario != null && Math.abs(Number(x.precio_unitario) - l.precio) > 0.005) pl.difPrecio = Number(x.precio_unitario);
+            }
+          }
+          const cands = man ? [] : (lineasPorProd.get(prod.id) ?? []).filter(x => pend[x.id] > 0 && (!f.compraId || x.solicitud_id === f.compraId)).sort((a, b) => {
             const sa = solById[a.solicitud_id] ?? {}, sb = solById[b.solicitud_id] ?? {};
             const rank = (x, s) => [
               l.oc && odNorm(s.referencia) === odNorm(l.oc) ? 0 : 1,
@@ -6900,8 +6919,9 @@
         }
         pl.falta = f.incluida ? resto : l.qty;
         if (f.incluida) f.cubFalta += resto;
-        f.planLineas.push(pl);
+        plTmp[li] = pl;
       });
+      f.planLineas = plTmp.filter(Boolean);
       // empresa / proveedor según las compras elegidas
       const peso = { prov: {}, emp: {} };
       f.planLineas.forEach(pl => pl.asigs.forEach(a => {
@@ -6943,7 +6963,19 @@
         else if (pl.falta > 0) est = maeTag(`faltan ${maeNum(pl.falta)} sin compra`, 'warn');
         else est = maeTag('✔ completo', 'ok');
         if (pl.difPrecio !== null) est += ' ' + maeTag(`precio compra ${formatUSDCent(pl.difPrecio)}`, 'warn');
-        return `<tr><td>${esc(pl.codigo)}</td><td>${esc(pl.nombre)}</td><td>${maeNum(pl.qty)}</td><td>${formatUSDCent(pl.precio)}</td><td>${chips}</td><td>${est}</td></tr>`;
+        const abierto = odFac.editando === i + '|' + pl.li;
+        const btnMan = pl.productoId ? ` <button type="button" class="action-btn" data-od-man="${i}|${pl.li}">${pl.manual ? '✎ Cambiar' : 'Elegir compra'}</button>` : '';
+        let panel = '';
+        if (abierto && pl.productoId) {
+          const solById2 = Object.fromEntries((odFac.sols ?? []).map(so => [so.id, so]));
+          const act = Object.fromEntries(pl.asigs.map(a => [a.lineaId, a.cantidad]));
+          const opts = (odFac.lineas ?? []).filter(x => x.producto_id === pl.productoId && ((odFac.pendIni?.[x.id] ?? 0) > 0 || act[x.id])).map(x => {
+            const so = solById2[x.solicitud_id] ?? {};
+            return `<div style="display:flex; gap:0.6rem; align-items:center; margin:0.3rem 0;"><span style="flex:1;"><strong>${esc(so.referencia ?? '?')}</strong> · ${esc(so.referencia_proveedor || 'sin ref. proveedor')} · pedido ${maeNum(x.cantidad)} · pendiente ${maeNum((odFac.pendIni?.[x.id] ?? 0) + (act[x.id] ?? 0))}</span><input type="number" min="0" step="1" style="width:90px;" data-od-man-q="${x.id}" value="${act[x.id] ?? ''}" placeholder="0"></div>`;
+          }).join('') || '<div style="color:var(--amber);">Ninguna compra tiene pendiente este producto.</div>';
+          panel = `<tr><td colspan="6" style="background:rgba(80,120,255,0.07);"><div style="padding:0.5rem 0.25rem;"><div style="margin-bottom:0.3rem;">Repartí las <strong>${maeNum(pl.qty)}</strong> cubiertas facturadas de <strong>${esc(pl.nombre)}</strong> entre las líneas de compra:</div>${opts}<div style="margin-top:0.5rem; display:flex; gap:0.5rem;"><button type="button" class="btn-primary" data-od-man-ok="${i}|${pl.li}">Aplicar</button><button type="button" class="btn-secondary" data-od-man-auto="${i}|${pl.li}">Volver a automático</button><button type="button" class="btn-secondary" data-od-man-x="1">Cerrar</button></div></div></td></tr>`;
+        }
+        return `<tr><td>${esc(pl.codigo)}</td><td>${esc(pl.nombre)}</td><td>${maeNum(pl.qty)}</td><td>${formatUSDCent(pl.precio)}</td><td>${chips}</td><td>${est}${btnMan}</td></tr>${panel}`;
       }).join('');
       return `<div class="od-fac ${f.incluida ? '' : 'off'}">
         <div class="od-fac-head">
@@ -7247,7 +7279,22 @@
       if (ac) odPendAceptar(Number(ac.dataset.odPendAceptar), ac);
     });
     const fp = document.getElementById('od-fac-preview');
-    fp.addEventListener('click', (e) => { if (e.target.id === 'od-fac-importar') odFacImportar(); });
+    fp.addEventListener('click', (e) => {
+      const t = e.target.closest?.('button'); if (!t) return;
+      if (t.id === 'od-fac-importar') { odFacImportar(); return; }
+      const ctx = (v) => { const [fi, li] = v.split('|').map(Number); return { f: odFac.lista[fi], fi, li }; };
+      if (t.dataset.odMan !== undefined) { odFac.editando = odFac.editando === t.dataset.odMan ? null : t.dataset.odMan; odFacRender(); }
+      else if (t.dataset.odManX !== undefined) { odFac.editando = null; odFacRender(); }
+      else if (t.dataset.odManAuto !== undefined) { const { f, li } = ctx(t.dataset.odManAuto); if (f.manual) delete f.manual[li]; odFac.editando = null; odFacCalcular(); odFacRender(); }
+      else if (t.dataset.odManOk !== undefined) {
+        const { f, li } = ctx(t.dataset.odManOk);
+        const q = {}; let suma = 0;
+        document.querySelectorAll('[data-od-man-q]').forEach(inp => { const n = Number(inp.value) || 0; if (n > 0) { q[inp.dataset.odManQ] = n; suma += n; } });
+        if (suma > f.lineas[li].qty) { showToast(`Repartiste ${suma} y la factura tiene ${f.lineas[li].qty} de esa línea`, 'error'); return; }
+        f.manual = f.manual ?? {}; if (suma > 0) f.manual[li] = q; else delete f.manual[li];
+        odFac.editando = null; odFacCalcular(); odFacRender();
+      }
+    });
     fp.addEventListener('change', (e) => {
       const t = e.target;
       if (t.dataset.odFacChk !== undefined) { odFac.lista[Number(t.dataset.odFacChk)].incluida = t.checked; odFacCalcular(); odFacRender(); }
