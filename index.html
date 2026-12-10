@@ -978,6 +978,7 @@
               <input type="search" id="sol-buscar" class="search-input" style="width:100%;" placeholder="Ej: 26CFTON017PCR, C 0001-00006955, 0000081…" autocomplete="off">
             </div>
             <button type="button" class="btn-secondary" id="sol-filtros-limpiar">Limpiar filtros</button>
+            <button type="button" class="btn-primary" id="sol-multi-abrir" title="Para cuando un embarque trae productos de varias proformas">Repartir importación entre compras</button>
           </div>
         </div>
 
@@ -1693,6 +1694,31 @@
         <button type="submit" class="btn-primary">Guardar reparto</button>
       </div>
     </form>
+  </div>
+</div>
+
+<div class="modal-overlay" id="modal-multi">
+  <div class="modal" style="max-width:1150px; width:96vw;">
+    <h3>Repartir una importación entre varias compras</h3>
+    <div class="form-error" id="mm-error"></div>
+    <div class="field" style="font-size:0.8rem; color:var(--gray-mid);">Para cuando llega un embarque que mezcla productos de varias proformas. Elegí la importación y las compras, y cargá en la grilla cuántas cubiertas de cada producto vienen de cada compra. Lo que no cargues queda pendiente en su compra para el próximo embarque.</div>
+    <div class="form-row">
+      <div class="field"><label>Proveedor</label><select id="mm-proveedor"></select></div>
+      <div class="field"><label>Importación</label><select id="mm-importacion"></select></div>
+      <div class="field" id="mm-nueva-wrap" style="display:none;"><label>Nombre de la importación nueva</label><input type="text" id="mm-nueva" placeholder="Ej: EVG_TBR_CB_0403"></div>
+      <div class="field"><label>Nº de factura (opcional)</label><input type="text" id="mm-factura" placeholder="Factura de este embarque"></div>
+    </div>
+    <div class="field"><label>Compras que participan</label><div id="mm-compras" style="display:flex; flex-wrap:wrap; gap:0.4rem 1rem;"></div></div>
+    <div class="form-row" style="align-items:end;">
+      <div class="field"><label>Filtrar productos</label><input type="search" id="mm-buscar" class="search-input" placeholder="Medida, modelo o código…" autocomplete="off"></div>
+      <div class="field" style="flex:0 0 auto;"><button type="button" class="action-btn" id="mm-vaciar">Vaciar todo</button></div>
+    </div>
+    <div class="po-wrap" style="max-height:52vh; overflow:auto;"><table class="po-table" id="mm-tabla"></table></div>
+    <div id="mm-total" style="margin-top:0.6rem; font-size:0.85rem; font-weight:600;"></div>
+    <div class="modal-close-row">
+      <button type="button" class="btn-secondary" data-close-modal="modal-multi">Cancelar</button>
+      <button type="button" class="btn-primary" id="mm-guardar">Guardar reparto</button>
+    </div>
   </div>
 </div>
 
@@ -3818,6 +3844,183 @@
     }
     btn.disabled = false;
   });
+
+  // ---------------------------------------------------------------
+  // REPARTIR UNA IMPORTACIÓN ENTRE VARIAS COMPRAS (proformas)
+  // Una factura/importación puede traer productos de varias proformas: grilla producto × compra.
+  // ---------------------------------------------------------------
+  const mm = { sols: [], lineas: [], asigs: [], imps: [], marcadas: new Set(), cargando: false };
+
+  async function openMultiModal() {
+    const err = document.getElementById('mm-error'); err.style.display = 'none';
+    const provs = await ensureProveedoresCache();
+    const sel = document.getElementById('mm-proveedor');
+    const actual = document.getElementById('sol-filtro-proveedor')?.value || '';
+    sel.innerHTML = '<option value="">— Elegir proveedor —</option>' + provs.map(p => `<option value="${p.id}">${esc(p.nombre)}</option>`).join('');
+    sel.value = actual;
+    document.getElementById('mm-factura').value = ''; document.getElementById('mm-buscar').value = '';
+    openModal('modal-multi');
+    await mmCargar();
+  }
+
+  async function mmCargar() {
+    const provId = document.getElementById('mm-proveedor').value;
+    const tabla = document.getElementById('mm-tabla');
+    if (!provId) { document.getElementById('mm-compras').innerHTML = ''; document.getElementById('mm-importacion').innerHTML = '<option value="">Elegí primero el proveedor</option>'; tabla.innerHTML = ''; document.getElementById('mm-total').textContent = ''; return; }
+    tabla.innerHTML = '<tbody><tr><td class="loading-text">Cargando…</td></tr></tbody>';
+    try {
+      const sols = await fetchTodo(() => supabaseClient.from('solicitudes_compra').select('id, referencia, referencia_proveedor, fecha, empresa_compradora_id, proveedor_id, linea_producto').eq('proveedor_id', provId).order('fecha'));
+      const ids = sols.map(s => s.id);
+      const [lineas, asigs, imps] = await Promise.all([
+        ids.length ? fetchTodo(() => supabaseClient.from('solicitud_lineas').select('id, solicitud_id, producto_id, cantidad, precio_unitario, productos(codigo, descripcion, medida)').in('solicitud_id', ids).order('id')) : [],
+        fetchTodo(() => supabaseClient.from('compra_linea_asignaciones').select('id, solicitud_linea_id, importacion_id, cantidad, factura').order('id')),
+        fetchTodo(() => supabaseClient.from('importaciones').select('id, descripcion, etapa, empresa_compradora_id, proveedor_id, fecha_eta, monto_fob').eq('proveedor_id', provId).order('id')),
+      ]);
+      mm.sols = sols; mm.lineas = lineas; mm.imps = imps.filter(i => i.etapa !== 'finalizado');
+      const lineaIds = new Set(lineas.map(l => l.id));
+      mm.asigs = asigs.filter(a => lineaIds.has(a.solicitud_linea_id));
+      imps.forEach(i => { importacionesTodasById[i.id] = importacionesTodasById[i.id] ?? i; });
+      const isel = document.getElementById('mm-importacion');
+      const prev = isel.value;
+      isel.innerHTML = '<option value="">— Elegir —</option><option value="__nueva__">➕ Crear importación nueva</option>' + mm.imps.map(i => `<option value="${i.id}">${esc(i.descripcion)}${i.fecha_eta ? ' · ETA ' + formatFecha(i.fecha_eta) : ''}</option>`).join('');
+      if (prev && [...isel.options].some(o => o.value === prev)) isel.value = prev;
+      mm.marcadas = new Set(); mmCompras(true);
+    } catch (e) {
+      tabla.innerHTML = `<tbody><tr><td style="color:var(--red,#f87171);">No se pudo cargar: ${esc(e.message ?? String(e))}</td></tr></tbody>`;
+    }
+  }
+
+  // Cantidad de una línea ya asignada a OTRAS importaciones / a la elegida
+  function mmOtras(lineaId, impId) { return mm.asigs.filter(a => a.solicitud_linea_id === lineaId && a.importacion_id !== impId).reduce((s, a) => s + Number(a.cantidad || 0), 0); }
+  function mmAqui(lineaId, impId) { return mm.asigs.find(a => a.solicitud_linea_id === lineaId && a.importacion_id === impId); }
+
+  function mmCompras(auto) {
+    const impId = document.getElementById('mm-importacion').value;
+    const real = impId && impId !== '__nueva__' ? impId : null;
+    const pend = (sol) => mm.lineas.filter(l => l.solicitud_id === sol.id).reduce((s, l) => s + Math.max(Number(l.cantidad || 0) - mmOtras(l.id, real), 0), 0);
+    const visibles = mm.sols.filter(s => pend(s) > 0);
+    if (auto) { mm.marcadas = new Set(visibles.map(s => s.id)); }
+    document.getElementById('mm-compras').innerHTML = visibles.map(s => `<label style="display:flex; gap:0.4rem; align-items:center; font-size:0.85rem; font-weight:400; text-transform:none; letter-spacing:normal; white-space:nowrap; cursor:pointer;"><input type="checkbox" style="width:auto; margin:0;" data-mm-sol="${s.id}" ${mm.marcadas.has(s.id) ? 'checked' : ''}><span><strong>${esc(s.referencia)}</strong> <span style="color:var(--gray-mid);">${esc(s.referencia_proveedor || 'sin ref.')} · pend. ${Number(pend(s)).toLocaleString('es-AR')}</span></span></label>`).join('') || '<span style="color:var(--gray-mid);">Este proveedor no tiene compras con pendiente.</span>';
+    mmGrilla();
+  }
+
+  function mmGrilla() {
+    // conserva lo ya tipeado al redibujar
+    const tipeado = {}; document.querySelectorAll('[data-mm-linea]').forEach(i => { if (i.value !== '') tipeado[i.dataset.mmLinea] = i.value; });
+    const impId = document.getElementById('mm-importacion').value;
+    const real = impId && impId !== '__nueva__' ? impId : null;
+    const cols = mm.sols.filter(s => mm.marcadas.has(s.id));
+    const tabla = document.getElementById('mm-tabla');
+    if (!cols.length) { tabla.innerHTML = '<tbody><tr><td style="color:var(--gray-mid);">Marcá al menos una compra.</td></tr></tbody>'; document.getElementById('mm-total').textContent = ''; return; }
+    const mmNorm = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    const q = mmNorm(document.getElementById('mm-buscar').value);
+    const prods = new Map();
+    mm.lineas.filter(l => mm.marcadas.has(l.solicitud_id)).forEach(l => { if (!prods.has(l.producto_id)) prods.set(l.producto_id, l.productos ?? {}); });
+    const filas = [...prods.entries()].filter(([, p]) => !q || mmNorm([p.codigo, p.descripcion, p.medida].join(' ')).includes(q))
+      .sort((a, b) => String(a[1].medida ?? '').localeCompare(String(b[1].medida ?? '')) || String(a[1].descripcion ?? '').localeCompare(String(b[1].descripcion ?? '')));
+    const head = `<thead><tr><th>Producto</th><th>Medida</th>${cols.map(s => `<th style="text-align:center;">${esc(s.referencia)}<div style="font-weight:400; font-size:0.72rem; color:var(--gray-mid);">${esc(s.referencia_proveedor || '')}</div></th>`).join('')}<th>Total</th></tr></thead>`;
+    const body = filas.map(([pid, p]) => {
+      const celdas = cols.map(s => {
+        const ls = mm.lineas.filter(l => l.solicitud_id === s.id && l.producto_id === pid);
+        if (!ls.length) return '<td style="text-align:center; color:var(--gray-mid);">—</td>';
+        return '<td style="text-align:center;">' + ls.map(l => {
+          const otras = mmOtras(l.id, real), pedido = Number(l.cantidad || 0), max = Math.max(pedido - otras, 0);
+          const ya = real && mmAqui(l.id, real) ? Number(mmAqui(l.id, real).cantidad) : '';
+          const val = tipeado[l.id] !== undefined ? tipeado[l.id] : ya;
+          return `<input type="number" min="0" step="1" style="width:80px;" data-mm-linea="${l.id}" data-max="${max}" data-pedido="${pedido}" data-otras="${otras}" data-sol="${s.id}" value="${val}" ${max === 0 ? 'title="Ya está todo asignado a otras importaciones"' : ''}><div style="font-size:0.7rem; color:var(--gray-mid);">pend. ${Number(max - (real && mmAqui(l.id, real) ? Number(mmAqui(l.id, real).cantidad) : 0)).toLocaleString('es-AR')} de ${Number(pedido).toLocaleString('es-AR')}</div>`;
+        }).join('') + '</td>';
+      }).join('');
+      return `<tr data-mm-prod="${pid}"><td>${p.codigo ? esc(p.codigo) + ' — ' : ''}${esc(p.descripcion ?? '—')}</td><td>${esc(p.medida ?? '—')}</td>${celdas}<td data-mm-rowtot style="font-weight:600;">0</td></tr>`;
+    }).join('');
+    const pie = `<tfoot><tr><td colspan="2" style="font-weight:600;">Total por compra</td>${cols.map(s => `<td style="text-align:center; font-weight:600;" data-mm-coltot="${s.id}">0</td>`).join('')}<td data-mm-grand style="font-weight:600;">0</td></tr><tr><td colspan="2"></td>${cols.map(s => `<td style="text-align:center;"><button type="button" class="action-btn" data-mm-todo="${s.id}">Todo lo pendiente</button></td>`).join('')}<td></td></tr></tfoot>`;
+    tabla.innerHTML = head + '<tbody>' + (body || '<tr><td colspan="99" style="color:var(--gray-mid);">Ningún producto coincide.</td></tr>') + '</tbody>' + pie;
+    mmTotales();
+  }
+
+  function mmTotales() {
+    let grand = 0; const col = {};
+    document.querySelectorAll('#mm-tabla tbody tr[data-mm-prod]').forEach(tr => {
+      let r = 0;
+      tr.querySelectorAll('[data-mm-linea]').forEach(i => { const n = Number(i.value) || 0; r += n; col[i.dataset.sol] = (col[i.dataset.sol] ?? 0) + n; i.style.borderColor = n > Number(i.dataset.max) ? 'var(--amber, #f59e0b)' : ''; });
+      tr.querySelector('[data-mm-rowtot]').textContent = r.toLocaleString('es-AR'); grand += r;
+    });
+    document.querySelectorAll('[data-mm-coltot]').forEach(td => { td.textContent = (col[td.dataset.mmColtot] ?? 0).toLocaleString('es-AR'); });
+    const g = document.querySelector('[data-mm-grand]'); if (g) g.textContent = grand.toLocaleString('es-AR');
+    document.getElementById('mm-total').textContent = `Total en esta importación: ${grand.toLocaleString('es-AR')} cubiertas`;
+  }
+
+  async function mmGuardar() {
+    const err = document.getElementById('mm-error'); err.style.display = 'none';
+    const fail = (m) => { err.textContent = m; err.style.display = 'block'; };
+    let impId = document.getElementById('mm-importacion').value;
+    if (!impId) return fail('Elegí la importación (o creá una nueva).');
+    const nueva = impId === '__nueva__';
+    if (nueva && !document.getElementById('mm-nueva').value.trim()) return fail('Poné el nombre de la importación nueva.');
+    const facIn = document.getElementById('mm-factura').value.trim();
+    const items = [], ampliar = [];
+    document.querySelectorAll('[data-mm-linea]').forEach(inp => {
+      const qty = Number(inp.value) || 0, max = Number(inp.dataset.max), otras = Number(inp.dataset.otras) || 0;
+      const existente = nueva ? null : mmAqui(inp.dataset.mmLinea, impId);
+      if (qty < 0) { fail('Las cantidades no pueden ser negativas.'); items.invalido = true; return; }
+      if (qty > max) ampliar.push({ id: inp.dataset.mmLinea, nuevoPedido: otras + qty, exceso: qty - max });
+      if (qty > 0 || existente) items.push({ lineaId: inp.dataset.mmLinea, qty, existente, solId: inp.dataset.sol });
+    });
+    if (items.invalido) return;
+    const conQty = items.filter(i => i.qty > 0);
+    if (!conQty.length && !items.some(i => i.existente)) return fail('Cargá al menos una cantidad mayor a 0.');
+    if (nueva) {
+      const emps = new Set(conQty.map(i => mm.sols.find(s => s.id === i.solId)?.empresa_compradora_id));
+      if (emps.size > 1) return fail('Las compras elegidas son de distintas empresas compradoras: no se pueden juntar en una importación nueva.');
+    }
+    if (ampliar.length && !confirm(`En ${ampliar.length} línea(s) la cantidad supera lo pedido (${ampliar.map(x => '+' + x.exceso).join(', ')}). ¿Ampliar esas compras con las unidades extra?`)) return;
+    const btn = document.getElementById('mm-guardar'); btn.disabled = true;
+    let creada = null;
+    try {
+      for (const x of ampliar) { const { error } = await supabaseClient.from('solicitud_lineas').update({ cantidad: x.nuevoPedido }).eq('id', x.id); if (error) throw error; }
+      if (nueva) {
+        const primera = mm.sols.find(s => s.id === conQty[0].solId);
+        const fob = conQty.reduce((a, i) => a + i.qty * Number(mm.lineas.find(l => l.id === i.lineaId)?.precio_unitario || 0), 0);
+        const peso = {}; conQty.forEach(i => { const lp = mm.sols.find(s => s.id === i.solId)?.linea_producto; if (lp) peso[lp] = (peso[lp] ?? 0) + i.qty; });
+        const rubro = Object.entries(peso).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+        const { data, error } = await supabaseClient.from('importaciones').insert([{ empresa_compradora_id: primera.empresa_compradora_id, proveedor_id: primera.proveedor_id, descripcion: document.getElementById('mm-nueva').value.trim(), rubro, monto_fob: fob > 0 ? fob : null }]).select('id').single();
+        if (error) throw new Error('No se pudo crear la importación: ' + error.message);
+        impId = data.id; creada = impId;
+      }
+      const upserts = conQty.map(i => ({ solicitud_linea_id: i.lineaId, importacion_id: impId, cantidad: i.qty, factura: facIn || i.existente?.factura || null }));
+      if (upserts.length) { const { error } = await supabaseClient.from('compra_linea_asignaciones').upsert(upserts, { onConflict: 'solicitud_linea_id,importacion_id' }); if (error) throw error; }
+      const borrar = items.filter(i => i.qty === 0 && i.existente).map(i => i.existente.id);
+      if (borrar.length) { const { error } = await supabaseClient.from('compra_linea_asignaciones').delete().in('id', borrar); if (error) throw error; }
+      if (!nueva) await autoFobSiVacio(impId);
+      closeModal('modal-multi');
+      showToast(nueva ? 'Importación creada y repartida entre las compras' : 'Reparto guardado');
+      loadComprasView();
+    } catch (e) {
+      if (creada) { try { await supabaseClient.from('importaciones').delete().eq('id', creada); } catch (x) { /* nada */ } }
+      fail('No se pudo guardar: ' + (e.message ?? e));
+    }
+    btn.disabled = false;
+  }
+
+  document.getElementById('sol-multi-abrir').addEventListener('click', openMultiModal);
+  document.getElementById('mm-proveedor').addEventListener('change', mmCargar);
+  document.getElementById('mm-importacion').addEventListener('change', (e) => {
+    document.getElementById('mm-nueva-wrap').style.display = e.target.value === '__nueva__' ? '' : 'none';
+    document.querySelectorAll('[data-mm-linea]').forEach(i => { i.value = ''; });
+    mmCompras(true);
+  });
+  document.getElementById('mm-compras').addEventListener('change', (e) => {
+    const id = e.target.dataset.mmSol; if (!id) return;
+    e.target.checked ? mm.marcadas.add(id) : mm.marcadas.delete(id); mmGrilla();
+  });
+  document.getElementById('mm-buscar').addEventListener('input', debounce(mmGrilla, 150));
+  document.getElementById('mm-tabla').addEventListener('input', (e) => { if (e.target.dataset?.mmLinea) mmTotales(); });
+  document.getElementById('mm-tabla').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-mm-todo]'); if (!b) return;
+    document.querySelectorAll(`[data-mm-linea][data-sol="${b.dataset.mmTodo}"]`).forEach(i => { i.value = Number(i.dataset.max) || ''; });
+    mmTotales();
+  });
+  document.getElementById('mm-vaciar').addEventListener('click', () => { document.querySelectorAll('[data-mm-linea]').forEach(i => { i.value = ''; }); mmTotales(); });
+  document.getElementById('mm-guardar').addEventListener('click', mmGuardar);
 
   document.getElementById('msol-linea-producto').addEventListener('change', async (e) => {
     if (e.target.value !== '__nuevo__') return;
